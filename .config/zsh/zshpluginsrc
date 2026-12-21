@@ -36,6 +36,7 @@ source /usr/share/fzf/completion.zsh
 source ~/.config/zsh/plugins/fzf-zsh-plugin/fzf-zsh-plugin.zsh
 source /usr/share/zsh/plugins/fzf-tab-git/fzf-tab.zsh
 
+zvm_after_init_commands+=('[ -f "$XDG_CONFIG_HOME/zsh/zshfixrc" ] && source "$XDG_CONFIG_HOME/zsh/zshfixrc"')
 zvm_config() {
     #ZSH_VI_MODE_CURSOR=false
     ZVM_INSERT_MODE_CURSOR="$ZVM_CURSOR_BLINKING_BEAM"
