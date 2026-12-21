@@ -39,6 +39,28 @@ on   = [ "c", "m" ]
 run  = "plugin chmod"
 desc = "Chmod on selected files"
 
+# todo: use this syntax everywhere
+#[mgr]
+#prepend_keymap = [
+#  { on = ["R", "m"], run = "plugin rclone mount", desc = "Mount an rclone remote" },
+#  { on = ["R", "u"], run = "plugin rclone unmount", desc = "Unmount an rclone remote" },
+#  { on = ["R", "j"], run = "plugin rclone mounts", desc = "Go to a mounted remote" },
+#]
+[[mgr.prepend_keymap]]
+on = ["R", "m"]
+run = "plugin rclone mount"
+desc = "Mount an rclone remote"
+
+[[mgr.prepend_keymap]]
+on = ["R", "u"]
+run = "plugin rclone unmount"
+desc = "Unmount an rclone remote"
+
+[[mgr.prepend_keymap]]
+on = ["R", "j"]
+run = "plugin rclone mounts"
+desc = "Go to a mounted remote"
+
 ## \Plugins ##
 
 ## Tools ##
