@@ -1,11 +1,11 @@
 ---@param msg string
 local notify_warn = function(msg)
-    ya.notify { title = "ZFS", content = msg, level = "warn", timeout = 5 }
+    ya.notify { title = "Time Travel", content = msg, level = "warn", timeout = 5 }
 end
 
 ---@param msg string
 local notify_error = function(msg)
-    ya.notify { title = "ZFS", content = msg, level = "error", timeout = 5 }
+    ya.notify { title = "Time Travel", content = msg, level = "error", timeout = 5 }
 end
 
 ---@param arr table
@@ -148,7 +148,7 @@ local zfs_relative = function(cwd, mountpoint)
 end
 
 ---@class Snapshot
----@field name string
+---@field id string
 ---@field path string
 
 ---@param dataset string
@@ -190,6 +190,50 @@ local function btrfs_mountpoint(cwd)
     return trim(cmd.stdout)
 end
 
+---@param path string
+---@return string|nil
+local function parent_dir(path)
+    if path == "/" then
+        return nil
+    end
+    local parent = path:match("^(.*)/[^/]+$")
+    if parent == nil then
+        return nil
+    end
+    return parent == "" and "/" or parent
+end
+
+--- Walks up from `cwd` to the nearest subvolume root. On BTRFS the root
+--- directory of every subvolume has inode 256.
+---@param cwd string
+---@return string|nil
+local function btrfs_subvolume_root(cwd)
+    local dir = cwd
+    while dir do
+        local out = Command("stat"):arg({ "-c", "%i", dir }):output()
+        if out and out.status.success and trim(out.stdout) == "256" then
+            return dir
+        end
+        dir = parent_dir(dir)
+    end
+    return nil
+end
+
+--- Path of `cwd` relative to its subvolume root: "" at the root itself,
+--- otherwise starting with "/".
+---@param cwd string
+---@param subvol_root string
+---@return string
+local function btrfs_relative(cwd, subvol_root)
+    if cwd == subvol_root then
+        return ""
+    end
+    if subvol_root == "/" then
+        return cwd
+    end
+    return cwd:sub(#subvol_root + 1)
+end
+
 ---Returns the current uuid and the parent uuid
 ---@param cwd string
 ---@return string|nil, string|nil
@@ -218,11 +262,19 @@ end
 ---@param mountpoint string
 ---@param current_uuid string
 ---@param current_parent_uuid string|nil
+---@param relative string
 ---@return { snapshots: Snapshot[], latest_path: string, current_snapshot_id: string }
-local function btrfs_snapshots(mountpoint, current_uuid, current_parent_uuid)
+local function btrfs_snapshots(mountpoint, current_uuid, current_parent_uuid, relative)
     local snapshots_cmd, _ = run_with_sudo("btrfs", { "subvolume", "list", "-q", "-u", mountpoint })
     if not snapshots_cmd then
         return {}
+    end
+
+    -- The subvolume whose history we are walking: either the live subvolume
+    -- itself, or the one the current snapshot was taken from.
+    local origin_uuid = current_uuid
+    if current_parent_uuid ~= nil and current_parent_uuid ~= "-" then
+        origin_uuid = current_parent_uuid
     end
 
     local snapshots = {}
@@ -231,37 +283,25 @@ local function btrfs_snapshots(mountpoint, current_uuid, current_parent_uuid)
 
     for line in snapshots_cmd.stdout:gmatch("[^\r\n]+") do
         local pattern = "ID (%d+) gen %d+ top level %d+ parent_uuid ([%w-]+)%s+uuid ([%w-]+) path (%S+)"
-        -- Extract the fields
         local subvol_id, parent_uuid, uuid, name = line:match(pattern)
-        parent_uuid = trim(parent_uuid)
 
-        local path = mountpoint .. "/" .. name
-        local is_parent = false
+        if subvol_id then
+            local path = mountpoint .. "/" .. name .. relative
 
-        if current_parent_uuid == "-" then
-            if parent_uuid == "-" and uuid == current_uuid then
-                is_parent = true
+            if uuid == origin_uuid then
+                -- the live subvolume
+                latest_path = path
+            elseif parent_uuid == origin_uuid then
+                -- a snapshot of the live subvolume (and only of it)
+                if uuid == current_uuid then
+                    current_snapshot_id = name
+                end
+                table.insert(snapshots, {
+                    id = name,
+                    subvol_id = tonumber(subvol_id), -- used only for sorting
+                    path = path,
+                })
             end
-        else
-            if uuid == current_parent_uuid then
-                is_parent = true
-            end
-        end
-
-        if is_parent then
-            latest_path = path
-        end
-
-        if uuid == current_uuid and not is_parent then
-            current_snapshot_id = name
-        end
-
-        if not is_parent then
-            table.insert(snapshots, {
-                id = name,
-                subvol_id = subvol_id, -- used only for sorting
-                path = path,
-            })
         end
     end
 
@@ -273,13 +313,66 @@ local function btrfs_snapshots(mountpoint, current_uuid, current_parent_uuid)
     return { snapshots = snapshots, latest_path = latest_path, current_snapshot_id = current_snapshot_id }
 end
 
+local WHICH_KEY_ALPHABET = "1234567890abcdefghijklmnopqrstuvwxyz"
+
+--- Assigns every entry a chord of the same length, so that no chord is a prefix of another. Chords longer than one
+--- key make `which` narrow the list down as they are typed, which keeps long snapshot lists usable.
+---@param count integer
+---@return string[][]
+local which_keys = function(count)
+    local base = #WHICH_KEY_ALPHABET
+    local width = 1
+    while base ^ width < count do
+        width = width + 1
+    end
+
+    local keys = {}
+    for i = 1, count do
+        local remaining = i - 1
+        local chord = {}
+        for pos = width, 1, -1 do
+            local digit = remaining % base
+            chord[pos] = WHICH_KEY_ALPHABET:sub(digit + 1, digit + 1)
+            remaining = math.floor(remaining / base)
+        end
+        keys[i] = chord
+    end
+    return keys
+end
+
+---@param snapshots Snapshot[]
+---@param current_snapshot_id string
+local select_snapshot = function(snapshots, current_snapshot_id)
+    local keys = which_keys(#snapshots)
+
+    local cands = {}
+    for i, snapshot in ipairs(snapshots) do
+        local desc = snapshot.id == current_snapshot_id and (snapshot.id .. " (current)") or snapshot.id
+        cands[i] = { on = keys[i], desc = desc }
+    end
+
+    local idx = ya.which { cands = cands }
+    if idx == nil then
+        return
+    end
+
+    local snapshot = snapshots[idx]
+    local dir = io.open(snapshot.path, "r")
+    if dir == nil then
+        return notify_warn("Current directory does not exist in snapshot " .. snapshot.id .. ".")
+    end
+    dir:close()
+
+    ya.emit("cd", { snapshot.path })
+end
+
 return {
     entry = function(_, job)
         local action = job.args[1]
         local cwd = get_cwd()
 
-        if action ~= "exit" and action ~= "prev" and action ~= "next" then
-            return notify_error("Invalid action: " .. action)
+        if action ~= "exit" and action ~= "prev" and action ~= "next" and action ~= "select" then
+            return notify_error("Invalid action: " .. tostring(action))
         end
 
         local fs_type = get_filesystem_type(cwd)
@@ -316,13 +409,21 @@ return {
             snapshots = zfs_snapshots(dataset, mountpoint, relative)
         elseif fs_type == "btrfs" then
             local mountpoint = btrfs_mountpoint(cwd)
-            local parent_uuid, uuid = btrfs_uuids(cwd)
+            local subvol_root = btrfs_subvolume_root(cwd)
 
-            if mountpoint == nil or uuid == nil then
+            if mountpoint == nil or subvol_root == nil then
                 return notify_error("Current directory is not within a BTRFS subvolume.")
             end
 
-            local ret = btrfs_snapshots(mountpoint, uuid, parent_uuid)
+            -- `btrfs subvolume show` only accepts a subvolume root
+            local parent_uuid, uuid = btrfs_uuids(subvol_root)
+            if uuid == nil then
+                return notify_error("Current directory is not within a BTRFS subvolume.")
+            end
+
+            local relative = btrfs_relative(cwd, subvol_root)
+
+            local ret = btrfs_snapshots(mountpoint, uuid, parent_uuid, relative)
             snapshots = ret.snapshots
             latest_path = ret.latest_path
             current_snapshot_id = ret.current_snapshot_id
@@ -335,6 +436,10 @@ return {
 
         if #snapshots == 0 then
             return notify_warn("No snapshots found.")
+        end
+
+        if action == "select" then
+            return select_snapshot(snapshots, current_snapshot_id)
         end
 
         ---@param start_idx integer
