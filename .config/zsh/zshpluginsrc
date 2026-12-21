@@ -20,6 +20,9 @@ fi
 eval $(thefuck --alias)
 source <(git lfs completion zsh)
 
+# nix devenv
+eval "$(devenv hook zsh)"
+
 # Auto notify
 AUTO_NOTIFY_IGNORE+=("yy" "yazi" "nvim" "docker" "btop" "nvtop" "fg" "kitten" "lazyconfig" "lazygit" "dua" "ncdu" "cbonsai" "batman" "man" "dragon-drop" "blazingjj")
 export AUTO_NOTIFY_THRESHOLD=5
